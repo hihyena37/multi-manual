@@ -1,3 +1,12 @@
+import { shiftDate } from './dateRecurrence.js'
+
+export function weekendClosingFriday(end) {
+  const weekday = new Date(end).getUTCDay()
+  if (weekday === 6) return shiftDate(end, -1)
+  if (weekday === 0) return shiftDate(end, -2)
+  return null
+}
+
 export const dailyTasks = [
   { id: 'qr', title: '참여청년 입·퇴실 QR 체크' },
   { id: 'attendance', title: '출석부 입·퇴실 시간 입력 + 출결합 정리' },

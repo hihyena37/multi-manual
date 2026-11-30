@@ -11,7 +11,7 @@ import { eventsOnDate, loadEvents } from './calendarEvents'
 import { courseSheetSchedule } from './courseSheetSchedule'
 import { busanCategoryOn, busanCourseCategories, busanLessonOn } from './busanCourseSheet'
 import { busanCohortId, cohortLabel, gumiCohortId } from './courses'
-import { attendanceDocuments, dailyTasks, periodTasks, weekdayOrder, weekdays, weeklyTasks, weekRange } from './routineTasks'
+import { attendanceDocuments, dailyTasks, periodTasks, weekdayOrder, weekdays, weekendClosingFriday, weeklyTasks, weekRange } from './routineTasks'
 import { occursOn, repeatOptions, shiftDate } from './dateRecurrence'
 
 const storageKey = 'work-manual.tasks.v1'
@@ -226,27 +226,26 @@ function RoutineList({ checked, toggle, edit, remove, hide, ...list }) {
   )} />
 }
 
-function NextWeekTasks({ start, end, items, add, remove }) {
+function UpcomingTasks({ start, items, add, remove }) {
   const [chosenDate, setChosenDate] = useState(start)
-  const date = chosenDate >= start && chosenDate <= end ? chosenDate : start
+  const date = chosenDate && chosenDate < start ? start : chosenDate
 
   return (
-    <section className="management-card next-week-tasks" aria-labelledby="next-week-title">
-      <h2 id="next-week-title">차주 할 일</h2>
-      <p className="checklist-range">{start} ~ {end}</p>
+    <section className="management-card next-week-tasks" aria-labelledby="upcoming-title">
+      <h2 id="upcoming-title">예정 할 일</h2>
       <form className="next-week-form" onSubmit={(event) => {
         event.preventDefault()
         const input = event.currentTarget.elements.namedItem('title')
         const title = input.value.trim()
         if (title && add(title, date)) input.value = ''
       }}>
-        <label>날짜<input type="date" min={start} max={end} value={date} onChange={(event) => setChosenDate(event.target.value)} required /></label>
-        <label>할 일<input name="title" placeholder="차주에 할 일을 적으세요" maxLength={160} required /></label>
+        <label>날짜<input type="date" min={start} value={date} onChange={(event) => setChosenDate(event.target.value)} required /></label>
+        <label>할 일<input name="title" placeholder="예정된 할 일을 적으세요" maxLength={160} required /></label>
         <button type="submit"><Plus size={16} aria-hidden="true" /> 추가</button>
       </form>
       {items.length > 0 && <ul className="next-week-list">
         {items.map((item) => <li key={item.id}>
-          <time dateTime={item.date}>{item.date.slice(5).replace('-', '/')}</time>
+          <time dateTime={item.date}>{item.date}</time>
           <span>{item.title}</span>
           <button type="button" onClick={() => remove(item.id)} aria-label={`${item.title} 삭제`}>삭제</button>
         </li>)}
@@ -312,18 +311,17 @@ export default function Home({ course, cohort }) {
     })
   }
   const [weekStart, weekEnd] = weekRange(today)
-  const nextWeekStart = shiftDate(weekStart, 7)
-  const nextWeekEnd = shiftDate(weekEnd, 7)
-  const nextWeekItems = tasks.filter((task) => !task.scheduleId && task.cohortId === cohort?.id
-    && task.date >= nextWeekStart && task.date <= nextWeekEnd)
-    .sort((a, b) => a.date.localeCompare(b.date))
+  const upcomingStart = shiftDate(today, 1)
+  const sunday = shiftDate(weekEnd, 2)
   const datedTasks = tasks.filter((task) => !task.scheduleId && (
     (task.cohortId ?? gumiCohortId) === cohort?.id
   ))
   const visibleTasks = datedTasks.filter((task) => occursOn(task.date, today, task.repeat))
+  const upcomingItems = datedTasks.filter((task) => (task.planned || !task.repeat) && task.date >= upcomingStart)
+    .sort((a, b) => a.date.localeCompare(b.date))
   // Older next-week entries were stored in the same format as one-off daily tasks.
   const thisWeekTasks = datedTasks.filter((task) => (task.planned || !task.repeat)
-    && task.date >= weekStart && task.date <= weekEnd)
+    && task.date >= weekStart && task.date <= sunday)
     .map((task) => ({ ...task, badge: weekdays[(new Date(task.date).getUTCDay() + 6) % 7] }))
   const checkedOn = (date) => new Set(tasks.filter((task) => task.date === date && task.scheduleId).map((task) => task.scheduleId))
   const checkedToday = checkedOn(today)
@@ -350,8 +348,33 @@ export default function Home({ course, cohort }) {
   const dailyChecks = (id) => dueWeeklyIds.has(id) ? checkedWeek : checkedToday
   const dailyActionDate = (id) => dueWeeklyIds.has(id) ? weekStart : today
   const daily = allDaily.filter((item) => !isHidden(item, dailyChecks(item.id)))
-  const weeklyEntries = [...allWeekly, ...thisWeekTasks]
-  const weekly = weeklyEntries.filter((item) => !isHidden(item, checkedWeek))
+  const closingTasks = events.flatMap((event) => {
+    if (!cohort || event.cohortId !== cohort.id || !event.days) return []
+    const friday = weekendClosingFriday(event.end)
+    if (friday !== weekEnd || friday < event.start) return []
+    const prefix = `period:${event.id}`
+    const documents = scopedItems(attendanceDocuments, prefix)
+      .map((item) => ({ ...item, groupId: `weekly-attendance:${event.id}` }))
+    return [...documents, ...scopedItems(periodTasks, prefix, true)]
+      .map((item) => ({ ...item, templateKey: undefined, badge: '금요일', weekly: true, periodStart: event.start }))
+  })
+  const weeklyEntries = [...allWeekly, ...thisWeekTasks, ...closingTasks]
+  const closingDates = new Map(closingTasks.map(({ id, periodStart }) => [id, periodStart]))
+  const weeklyActionDate = (id) => closingDates.get(id) ?? weekStart
+  const weeklyChecks = (item) => item.periodStart ? checkedOn(item.periodStart) : checkedWeek
+  const weekly = weeklyEntries.filter((item) => !isHidden(item, weeklyChecks(item)))
+  const weeklyGroups = new Map()
+  const weeklyRows = weekly.flatMap((item) => {
+    if (!item.groupId) return [item]
+    const group = weeklyGroups.get(item.groupId)
+    if (group) {
+      group.members.push(item)
+      return []
+    }
+    const newGroup = { id: item.groupId, title: '대한상의 출석부 정리', badge: item.badge, members: [item] }
+    weeklyGroups.set(item.groupId, newGroup)
+    return [newGroup]
+  })
   const documents = allDocuments.filter((item) => !isHidden(item, checkedUnit))
   const unit = allUnit.filter((item) => !isHidden(item, checkedUnit))
   const count = (items, checked) => items.filter(({ id }) => checked.has(id)).length
@@ -390,8 +413,8 @@ export default function Home({ course, cohort }) {
     event.currentTarget.elements.namedItem('title').value = ''
   }
 
-  function planNextWeek(title, date) {
-    if (!cohort || date < nextWeekStart || date > nextWeekEnd) return false
+  function planUpcomingTask(title, date) {
+    if (!cohort || !date || date < upcomingStart) return false
     return commit([...tasks, {
       id: crypto.randomUUID(), title, date, done: false, repeat: '', planned: true,
       courseId: course.id, cohortId: cohort.id,
@@ -431,6 +454,13 @@ export default function Home({ course, cohort }) {
 
   const routineActions = { edit: editRoutine, remove: removeRoutine }
   const toggleUnit = period ? (id, done) => toggleSchedule(period.start, id, done) : undefined
+
+  function renderWeeklyTask(item, rowProps, handle) {
+    if (!item.Icon) return renderTask(item, rowProps, handle, true)
+    return <ChecklistRow key={item.id} item={item} done={weeklyChecks(item).has(item.id)}
+      toggle={(id, done) => toggleSchedule(weeklyActionDate(id), id, done)} rowProps={rowProps} handle={handle}
+      hide={() => setHidden(weeklyActionDate(item.id), item.id, true)} {...(item.periodStart ? {} : routineActions)} />
+  }
 
   function sorting(group) {
     const key = `${scope}:${group}`
@@ -514,13 +544,21 @@ export default function Home({ course, cohort }) {
         <HiddenTasks items={allDaily.filter((item) => isHidden(item, dailyChecks(item.id)))} show={(id) => setHidden(dailyActionDate(id), id, false)} />
       </section>
       <section className="management-card home-checklist" aria-labelledby="weekly-title">
-        <ChecklistHeading id="weekly-title" title="주간 할 일" complete={weekly.filter((item) => item.Icon ? checkedWeek.has(item.id) : item.done).length} total={weekly.length} range={`${weekStart} ~ ${weekEnd}`} />
+        <ChecklistHeading id="weekly-title" title="주간 할 일" complete={weekly.filter((item) => item.Icon ? weeklyChecks(item).has(item.id) : item.done).length} total={weekly.length} range={`${weekStart} ~ ${sunday}`} />
         {cohort && <RoutineAdder key={`week:${cohort.id}`} weekly save={(fields) => editRoutine(`${scope}:week:custom-${crypto.randomUUID()}`, fields)} />}
-        <SortableChecklist key={scope} items={weekly} groupOrder={weekdayOrder} {...sorting('weekly')}
-          render={(item, rowProps, handle) => item.Icon ? (
-            <ChecklistRow key={item.id} item={item} done={checkedWeek.has(item.id)} toggle={(id, done) => toggleSchedule(weekStart, id, done)} rowProps={rowProps} handle={handle} hide={() => setHidden(weekStart, item.id, true)} {...routineActions} />
-          ) : renderTask(item, rowProps, handle, true)} />
-        <HiddenTasks items={weeklyEntries.filter((item) => isHidden(item, checkedWeek))} show={(id) => setHidden(weekStart, id, false)} />
+        <SortableChecklist key={scope} items={weeklyRows} groupOrder={weekdayOrder} {...sorting('weekly')}
+          render={(item, rowProps, handle) => item.members ? (
+            <li key={item.id} {...rowProps}>
+              <div className="task-row task-schedule">
+                {handle}
+                <h3 className="task-label checklist-group-title"><Folder size={17} aria-hidden="true" /> {item.title}</h3>
+                <span className="task-scope" data-weekday={item.badge}>{item.badge}</span>
+              </div>
+              <SortableChecklist items={item.members} className="checklist-subtasks" {...sorting('weekly-attendance')}
+                render={renderWeeklyTask} />
+            </li>
+          ) : renderWeeklyTask(item, rowProps, handle)} />
+        <HiddenTasks items={weeklyEntries.filter((item) => isHidden(item, weeklyChecks(item)))} show={(id) => setHidden(weeklyActionDate(id), id, false)} />
       </section>
       <section className="management-card home-checklist" aria-labelledby="unit-title">
         {cohort ? (
@@ -544,8 +582,8 @@ export default function Home({ course, cohort }) {
       </div>
       <div className="home-calendar-column">
         <Calendar mini course={course} cohort={cohort} today={today} />
-        {cohort && <NextWeekTasks start={nextWeekStart} end={nextWeekEnd} items={nextWeekItems}
-          add={planNextWeek} remove={(id) => commit(tasks.filter((task) => task.id !== id))} />}
+        {cohort && <UpcomingTasks start={upcomingStart} items={upcomingItems}
+          add={planUpcomingTask} remove={(id) => commit(tasks.filter((task) => task.id !== id))} />}
       </div>
       </div>
     </div>
